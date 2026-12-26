@@ -228,13 +228,28 @@ def installed(shape: str, components: Path | None = None) -> list[ec.EngineCompo
     return sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name))
 
 
+def _shapes_dirs(components: Path | None = None) -> list[Path]:
+    primary = shapes_dir(components)
+    dirs = [primary]
+    if components is None or ec._same_path(Path(components), ec.components_dir()):
+        for sys_root in ec.system_components_dirs():
+            cand = sys_root / DIR
+            if not any(ec._same_path(cand, existing) for existing in dirs):
+                dirs.append(cand)
+    return dirs
+
+
 def installed_shapes(components: Path | None = None) -> list[str]:
     """The shapes that have at least one readable engine package here."""
-    try:
-        names = sorted(d.name for d in shapes_dir(components).iterdir() if d.is_dir() and valid(d.name))
-    except OSError:
-        return []
-    return [name for name in names if installed(name, components)]
+    names: set[str] = set()
+    for folder in _shapes_dirs(components):
+        try:
+            for d in folder.iterdir():
+                if d.is_dir() and valid(d.name):
+                    names.add(d.name)
+        except OSError:
+            continue
+    return [name for name in sorted(names) if installed(name, components)]
 
 
 def newest_version(shape: str, components: Path | None = None) -> str | None:
@@ -432,7 +447,7 @@ def _prune(shape_root: Path, shape: str, keep_name: str) -> list[str]:
     `.updates/state.json` names them: the package a rollback or `strata components use` pinned, and the previous one a rollback returns to (#10015:
     an update deleted the pinned package and left the pin naming nothing)."""
     from strata_control import folder_use, longpath
-    found, _ = ec.scan(shape_root, component_id(shape))
+    found, _ = ec.scan(shape_root, component_id(shape), include_system=False)
     ordered = sorted(found, key=lambda item: (ec._version_key(item.version), item.root.name), reverse=True)
     kept = {keep_name, ec.pinned_folder(shape_root), ec.previous_folder(shape_root)} - {None}
     removed = []

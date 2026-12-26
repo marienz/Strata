@@ -57,6 +57,7 @@ READABLE_SCHEMAS = (1, 2)           # schema 1 (S3's first packages: no archs/mi
 MANIFEST = "engine-component.json"
 COMPONENT_ID = "strata-engine"
 ENV_DIR = "STRATA_COMPONENTS_DIR"
+ENV_SYSTEM_DIR = "STRATA_SYSTEM_COMPONENTS_DIR"
 ENV_BACKEND = "STRATA_ENGINE_BACKEND"
 ENV_REQUIRE_SIGNED = "STRATA_REQUIRE_SIGNED_COMPONENTS"
 #: The updater's state (``strata update``, ``strata components rollback``) lives in the component folder; the only member the
@@ -187,6 +188,40 @@ def components_dir(environ=None, *, windows: bool | None = None, home: Path | No
     if windows:
         return Path(environ.get("LOCALAPPDATA") or str(home / "AppData" / "Local")) / "Strata" / "components"
     return Path(environ.get("XDG_DATA_HOME") or str(home / ".local" / "share")) / "strata" / "components"
+
+
+def system_components_dirs(environ=None) -> list[Path]:
+    """Read-only system component roots from ``STRATA_SYSTEM_COMPONENTS_DIR`` (``os.pathsep``-separated, e.g. Nix store roots)."""
+    environ = os.environ if environ is None else environ
+    raw = environ.get(ENV_SYSTEM_DIR) or ""
+    dirs: list[Path] = []
+    seen: set[str] = set()
+    for part in raw.split(os.pathsep):
+        part = part.strip()
+        if not part:
+            continue
+        key = os.path.normpath(os.path.abspath(part))
+        if key not in seen:
+            seen.add(key)
+            dirs.append(Path(part))
+    return dirs
+
+
+def _same_path(a: Path, b: Path) -> bool:
+    return os.path.normpath(os.path.abspath(os.fspath(a))) == os.path.normpath(os.path.abspath(os.fspath(b)))
+
+
+def _system_roots_for(root: Path | None, component_id: str) -> list[Path]:
+    """Extra read-only roots to search beside ``root`` when ``root`` is the default components dir (or its shape subdir)."""
+    if component_id == COMPONENT_ID:
+        if root is None or _same_path(Path(root), components_dir()):
+            return system_components_dirs()
+        return []
+    from strata_control import shape_engine
+    shape = shape_engine.shape_of_component(component_id)
+    if shape and (root is None or _same_path(Path(root), shape_engine.root(shape))):
+        return [sys_root / shape_engine.DIR / shape for sys_root in system_components_dirs()]
+    return []
 
 
 def engine_dir(root: Path | None = None) -> Path:
@@ -1163,19 +1198,38 @@ def arch_native(archs, present: list[str]) -> bool:
 
 # ----------------------------------------------------------------------------------------------- resolve
 
-def scan(root: Path | None = None, component_id: str = COMPONENT_ID) -> tuple[list[EngineComponent], list[dict]]:
-    """Every readable engine package in the folder, and the ones that were not (with the reason). `component_id`: see read_manifest."""
-    folder = engine_dir(root)
+def _scan_one(folder: Path, component_id: str, seen_real: set[str]) -> tuple[list[EngineComponent], list[dict]]:
     found, problems = [], []
     try:
         entries = sorted(item for item in folder.iterdir() if item.is_dir() and not item.name.startswith("."))
     except OSError:
         return [], []
     for entry in entries[:64]:
+        real = os.path.normpath(os.path.realpath(entry))
+        if real in seen_real:
+            continue
+        seen_real.add(real)
         try:
             found.append(read_manifest(entry, component_id))
         except ComponentProblem as exc:
             problems.append({"folder": str(entry), "problem": str(exc)})
+    return found, problems
+
+
+def scan(root: Path | None = None, component_id: str = COMPONENT_ID, *, include_system: bool = True) -> tuple[list[EngineComponent], list[dict]]:
+    """Every readable engine package in the folder, and the ones that were not (with the reason). `component_id`: see read_manifest."""
+    base = Path(root) if root is not None else components_dir()
+    roots = [base]
+    if include_system:
+        for extra in _system_roots_for(root, component_id):
+            if not any(_same_path(extra, existing) for existing in roots):
+                roots.append(extra)
+    found, problems = [], []
+    seen_real: set[str] = set()
+    for candidate in roots:
+        f, p = _scan_one(engine_dir(candidate), component_id, seen_real)
+        found.extend(f)
+        problems.extend(p)
     return found, problems
 
 
@@ -1344,12 +1398,18 @@ def resolve(root: Path | None = None, *, backend: str | None = None, target: str
     found, problems = scan(base, component_id)
     if not found and not problems:
         msg = "the component folder holds no engine package"
-        if component_id == COMPONENT_ID and (base / "shapes").is_dir():
+        if component_id == COMPONENT_ID:
             # #10788: shapes/* engines exist (e.g. Qwen4 q4_lite) but generic components/engine/ is absent.
-            try:
-                has_shapes = any((p / "engine").is_dir() and any((p / "engine").iterdir()) for p in (base / "shapes").iterdir() if p.is_dir())
-            except OSError:
-                has_shapes = False
+            has_shapes = False
+            for candidate in [base, *_system_roots_for(base, component_id)]:
+                if not (candidate / "shapes").is_dir():
+                    continue
+                try:
+                    if any((p / "engine").is_dir() and any((p / "engine").iterdir()) for p in (candidate / "shapes").iterdir() if p.is_dir()):
+                        has_shapes = True
+                        break
+                except OSError:
+                    continue
             if has_shapes:
                 msg += " (only model-specific shape engines were found under shapes/; run `strata update --want-engine` to install the generic engine)"
         raise EngineMissing(msg, base)
